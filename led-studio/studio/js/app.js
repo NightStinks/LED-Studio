@@ -609,7 +609,7 @@ function drawDevices() {
     for (const d of devices) {
       card.append(el('div', { className: 'dev-row' },
         nameField(d.name, 'Name of this device', (name) => renameDevice(s, d, name)),
-        el('span', { className: 'dev-info', textContent: `${d.leds.toLocaleString()} lights · ${d.type === 'hue' ? 'Hue area' : d.type === 'govee' ? 'Govee light' : d.kind} · ${String(d.ip).split('#')[0]}` }),
+        el('span', { className: 'dev-info', textContent: `${d.leds.toLocaleString()} lights · ${d.type === 'hue' ? 'Hue area' : d.type === 'govee' ? 'Govee light' : d.type === 'wled' ? 'WLED strip' : d.kind} · ${String(d.ip).split('#')[0].replace('~', ' from LED ')}` }),
         d.online === false ? el('span', { className: 'dev-away', title: 'It is not answering. Check it is plugged in and on the Wi-Fi; it is picked up again by itself when it comes back.', textContent: 'Not connected' }) : ''));
     }
     card.append(mapBox);

@@ -101,6 +101,7 @@ function welcome(w) {
     w.firstRun ? null : ['Close', () => close(w), 'quiet'],
     ['Add Govee Lights', () => goveeFind(w)],
     ['Add Hue Lights', () => hueFind(w)],
+    ['Add WLED Lights', () => wledFind(w)],
     ['Add Twinkly Lights', () => { w.back = w.again = null; find(w); }, 'primary']
   ].filter(Boolean));
 }
@@ -416,11 +417,124 @@ async function goveeRead(w) {
   check(w);
 }
 
+// ---------- WLED: find a controller, choose one of its outputs or segments ----------
+// Each output or segment becomes a light of its own, drawn as a straight strip at its real length (from how many
+// LEDs a metre it has); it is bent into its real shape in the Scene Builder. Run this again for each one.
+
+async function wledFind(w) {
+  w.at = 'wled-find';
+  w.wled = w.wled || { extra: [], controllers: [], part: null, controller: null, name: '', perMetre: 60 };
+  fetchScenes(w);
+  show(w, 2, 'Looking for WLED controllers…', [el('p', { className: 'setup-hint', textContent: 'Asking every address on this network whether it is a WLED controller. This takes a few seconds.' })],
+    [['Back', () => welcome(w), 'quiet']]);
+  try {
+    const r = await ask('wled/find', { ips: w.wled.extra });
+    w.wled.controllers = r.controllers;
+  } catch (err) {
+    if (!w.alive || w.at !== 'wled-find') { return; }
+    show(w, 2, 'The search did not work', [el('p', { className: 'setup-bad', textContent: err.message })], [['Back', () => welcome(w), 'quiet'], ['Search again', () => wledFind(w), 'primary']]);
+    return;
+  }
+  if (w.alive && w.at === 'wled-find') { wledParts(w); }
+}
+
+function wledParts(w, problem) {
+  w.at = 'wled-parts';
+  const g = w.wled, list = el('div', { className: 'setup-choices' }), all = [];
+  let next = null;
+  const pick = (controller, part, card) => {
+    if (!g.part || g.part.address !== part.address) { g.name = ''; }
+    g.controller = controller; g.part = part;
+    for (const c of all) { c.classList.toggle('on', c === card); c.setAttribute('aria-checked', String(c === card)); }
+    if (next) { next.disabled = false; }
+  };
+  for (const c of g.controllers) {
+    list.append(el('p', { className: 'setup-hint' }, el('b', { textContent: c.name }), ` · ${c.ip} · ${lights(c.leds)} · WLED ${c.version}`));
+    for (const part of c.parts) {
+      const card = el('button', { type: 'button', className: 'setup-choice' }, el('strong', { textContent: part.name }),
+        el('span', { className: 'setup-device', textContent: `${part.kind === 'segment' ? 'Segment' : 'Output'} · LEDs ${part.start + 1}–${part.start + part.leds} · ${lights(part.leds)}` }),
+        part.scene ? el('span', { className: 'setup-tag', textContent: 'Scene: ' + part.scene }) : null);
+      card.setAttribute('role', 'radio');
+      card.setAttribute('aria-checked', 'false');
+      card.addEventListener('click', () => pick(c, part, card));
+      all.push(card);
+      list.append(card);
+    }
+  }
+  list.setAttribute('role', 'radiogroup');
+  const address = el('input', { type: 'text', placeholder: '192.168.1.50', inputMode: 'decimal', autocomplete: 'off' });
+  address.setAttribute('aria-label', 'Address of a WLED controller');
+  const add = el('button', { type: 'button', textContent: 'Add' });
+  const addNow = () => {
+    const ip = address.value.trim();
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) { wledParts(w, 'That does not look like an address. It should be four numbers, such as 192.168.1.50.'); return; }
+    if (!g.extra.includes(ip)) { g.extra.push(ip); }
+    wledFind(w);
+  };
+  add.addEventListener('click', addNow);
+  address.addEventListener('keydown', (e) => { if (e.key === 'Enter') { addNow(); } });
+  const none = !g.controllers.length;
+  const row = show(w, 2, none ? 'No WLED controllers answered' : 'Choose a strip', [
+    none ? el('p', { textContent: 'No WLED controller answered on this network. Check it is switched on, or type its address below.' })
+      : el('p', { textContent: 'Each segment (as named in WLED) and each LED output can be set up as a strip of its own. Choose one; add the others afterwards, each as its own scene, so each can be placed and bent on its own in the Scene Builder.' }),
+    none ? null : list,
+    problem ? el('p', { className: 'setup-bad', textContent: problem }) : null,
+    el('details', { className: 'setup-more', open: none }, el('summary', { textContent: 'Know its address?' }),
+      el('div', { className: 'setup-line' }, address, add))
+  ], [
+    ['Back', () => welcome(w), 'quiet'],
+    ['Search again', () => wledFind(w)],
+    ['Continue', () => wledDescribe(w), 'primary', true]
+  ]);
+  next = row.lastElementChild;
+  if (none) { next.hidden = true; }
+  g.part = null;
+}
+
+function wledDescribe(w, problem) {
+  const g = w.wled, part = g.part, c = g.controller;
+  if (!part) { return; }
+  w.at = 'wled-describe';
+  const nameInput = el('input', { type: 'text', value: g.name || (part.kind === 'segment' ? `${c.name} ${part.name}` : `${c.name} ${part.start + 1}–${part.start + part.leds}`), maxLength: 40, id: 'wled-name' });
+  const per = el('input', { type: 'number', min: 1, max: 500, step: 1, value: g.perMetre || 60, id: 'wled-per', inputMode: 'numeric' });
+  const keep = () => { g.name = nameInput.value.trim(); g.perMetre = Number(per.value) || 60; };
+  show(w, 2, 'Describe this strip', [
+    el('p', { textContent: `LEDs ${part.start + 1} to ${part.start + part.leds} of ${c.name}: ${lights(part.leds)}. It is laid out straight at its real length; bend it into its real shape in the Scene Builder.` }),
+    el('div', { className: 'setup-name' }, el('label', { htmlFor: 'wled-name', textContent: 'Name' }), nameInput),
+    el('div', { className: 'setup-name' }, el('label', { htmlFor: 'wled-per', textContent: 'LEDs per metre' }), per),
+    el('p', { className: 'setup-hint', textContent: 'Printed on the strip or its listing: 30, 60, 96 and 144 are usual. This sets how long the strip is drawn, so that effects pass along it at the same pace as across your other lights.' }),
+    problem ? el('p', { className: 'setup-bad', textContent: problem }) : null
+  ], [
+    ['Back', () => { keep(); wledParts(w); }, 'quiet'],
+    ['Continue', () => { keep(); wledRead(w); }, 'primary']
+  ]);
+}
+
+async function wledRead(w) {
+  const g = w.wled, part = g.part, c = g.controller;
+  if (!(g.perMetre >= 1 && g.perMetre <= 500)) { wledDescribe(w, 'Give the number of LEDs in one metre of the strip, from 1 to 500.'); return; }
+  w.at = 'wled-read';
+  show(w, 3, 'Checking the controller…', [el('p', { className: 'setup-hint', textContent: 'Asking the controller whether it is there.' })], [['Back', () => wledDescribe(w), 'quiet']]);
+  try {
+    w.read = await ask('wled/read', { ip: c.ip, start: part.start, leds: part.leds, name: g.name, spacing: Math.round(10000 / g.perMetre) / 100 });
+  } catch (err) {
+    if (!w.alive || w.at !== 'wled-read') { return; }
+    wledDescribe(w, err.message);
+    return;
+  }
+  if (!w.alive || w.at !== 'wled-read') { return; }
+  w.choice = { ips: [part.address] };
+  w.found = { devices: [{ ip: part.address, scene: part.scene || null }] };
+  w.back = () => wledDescribe(w);
+  w.again = () => wledRead(w);
+  check(w);
+}
+
 // ---------- lights on a Hue bridge: find the bridge, be let in, choose an entertainment area ----------
 // These join the ordinary steps again at "Does this look like your lights?". The bridge is only read from; the
 // one thing that changes on it is that it adds LED Studio to the apps it lets in, once its button is pressed.
 
-const where = (ip) => String(ip).split('#')[0];      // an area's address is its bridge's address and the area's id
+const where = (ip) => String(ip).split('#')[0].replace('~', ' from LED ');      // an area's address is its bridge's address and the area's id
 
 async function hueFind(w) {
   w.at = 'hue-find';
@@ -624,6 +738,7 @@ function check(w, problem) {
     legend.append(el('div', { className: 'legend-row' }, sw,
       el('span', { textContent: info.source === 'hue' ? `${d.name}: ${lights(d.leds)}, placed as in the Hue app`
         : info.source === 'govee' ? `${d.name}: ${lights(d.leds)}, placed as you described`
+        : info.source === 'wled' ? `${d.name}: ${lights(d.leds)}, a straight strip at its real length (bend it in the Scene Builder)`
         : `${d.name}: ${lights(d.leds)}, ${info.strands} strand${info.strands === 1 ? '' : 's'}, ${info.mapped3d ? 'mapped in 3D' : 'not mapped in 3D'}` })));
   });
   // The scene's name: the one these lights already have, else this scene's if it has no lights yet, else a new one.
@@ -697,6 +812,7 @@ function holders(controllers, count) {
   const kind = kindOf(controllers);
   if (kind === 'hue') { return `in ${count} entertainment area${count === 1 ? '' : 's'}`; }
   if (kind === 'govee') { return `(the sections of ${count} Govee light${count === 1 ? '' : 's'})`; }
+  if (kind === 'wled') { return `on ${count} WLED strip${count === 1 ? '' : 's'}`; }
   return `on ${count} controller${count === 1 ? '' : 's'}`;
 }
 
@@ -746,6 +862,7 @@ async function save(w) {
       el('li', {}, 'Every effect is put on the ', el('b', { textContent: 'mobile view' }), ' for you, where anyone at home can play it from a phone: ', el('a', { href: remote, textContent: remote, target: '_blank', rel: 'noopener' })),
       kindOf(r.controllers) === 'hue' ? el('li', {}, 'The picture places each light where the ', el('b', { textContent: 'Hue app' }), ' has it in the entertainment area. To move one, move it there, then run this setup again.')
         : kindOf(r.controllers) === 'govee' ? el('li', {}, 'To give these lights a different shape or number of sections, run this setup again.')
+        : kindOf(r.controllers) === 'wled' ? el('li', {}, 'The strip is drawn straight at its real length. In the ', el('b', { textContent: 'Scene Builder' }), ', move it to where it really is and bend it to the way it runs.')
           : el('li', {}, 'If the picture is not quite right (a few lights far from the rest, or flat lights shown with depth), the ', el('b', { textContent: '3D map editor' }), ' under Tools puts it right.')),
     el('p', { className: 'setup-hint', textContent: 'You can run this setup again at any time from "Setup Wizard" on the left, for example after re-mapping the lights or adding a set.' })
   ], [['Open LED Studio', () => location.reload(), 'primary']]);

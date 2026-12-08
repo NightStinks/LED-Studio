@@ -53,6 +53,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import govee
 import hue
+import wled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -761,6 +762,132 @@ class GoveeLight:
             self.sku or "light", "on" if how["on"] else "off", how["brightness"], {True: "on", False: "off", None: "it does not say"}[mode])
 
 
+# ---------- WLED: one output or segment of a WLED controller, as one device ----------
+# Its address is "<the controller's address>~<its first LED>" (see wled.py), so the outputs of one controller can
+# be set up as lights of their own. Frames go over DDP; when they stop, the controller goes back by itself to its
+# own effect after its realtime timeout. It is laid out straight; its real shape is given in the Scene Builder.
+
+class WledLight:
+    kind = "wled"
+
+    def __init__(self, name, address, leds):
+        self.name, self.ip, self.leds, self.bytes_per_led = name, address, leds, 3
+        self.host, self.start = wled.split(address)
+        self.token = None                           # (a sign-in is a thing of another kind of device)
+        self.lock = threading.Lock()
+        self.down = False
+        self.live = False
+        self.seq = 0
+        self.level = None                           # brightness, 0 to 1; read from this scene's memory when first needed
+        self.dimmer = (None, None)
+
+    def ready(self):
+        return self.live
+
+    def go_live(self):
+        with self.lock:
+            try:
+                wled.info(self.host)
+            except wled.WledError as e:
+                self.live = False
+                if not self.down:
+                    note("%s (%s) could not start: %s" % (self.name, self.host, e))
+                self.down = True
+                raise ControllerError("%s: it is not answering. Check it is switched on and on this network." % self.name)
+            if self.down:
+                note("%s (%s) is answering again" % (self.name, self.host))
+            self.down = False
+            self.live = True
+
+    def send(self, sock, block):
+        if not self.live:
+            return
+        if self.level is None:
+            self.level = number(recall().get("level", 100), 100, 1, 100) / 100.0
+        if self.level < 0.995:
+            if self.dimmer[0] != self.level:
+                self.dimmer = (self.level, bytes(int(v * self.level) for v in range(256)))
+            block = bytes(block).translate(self.dimmer[1])
+        self.seq = self.seq % 15 + 1
+        try:
+            for packet in wled.packets(block, self.start, self.seq):
+                sock.sendto(packet, (self.host, wled.DDP_PORT))
+        except OSError:
+            pass                                    # this machine's own network dropped for a moment: carry on
+
+    def mode(self):
+        return "rt" if self.live else "off"         # not being fed means the controller is back on its own effect
+
+    def live_mode(self):
+        """While feeding it: is it still showing the feed? "Live override" set in the WLED app means its owner
+        has taken it back, and the feed steps aside."""
+        try:
+            state = wled._get(self.host, "json/state")
+        except wled.WledError as e:
+            raise ControllerError("%s: %s" % (self.name, e))
+        return "movie" if int(state.get("lor") or 0) else "rt"
+
+    def _state(self, on):
+        try:
+            req = urllib.request.Request("http://%s/json/state" % self.host, data=json.dumps({"on": on}).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=2.0).close()
+        except OSError as e:
+            note("%s (%s) could not be switched %s: %s" % (self.name, self.host, "on" if on else "off", e))
+
+    def set_mode(self, mode):
+        """Off switches the whole controller off; anything else but the feed hands it back to its own effect."""
+        if mode == "rt":
+            return
+        self.end_live()
+        if mode == "off":
+            self._state(False)
+        elif mode == "movie":
+            self._state(True)
+
+    def end_live(self):
+        self.live = False                           # the controller goes back by itself once the frames stop
+
+    def set_brightness(self, value):
+        self.level = value / 100.0
+        remember(level=value)
+
+    def status(self, lead):
+        if self.down:
+            raise ControllerError("%s is not answering" % self.name)
+        if self.level is None:
+            self.level = number(recall().get("level", 100), 100, 1, 100) / 100.0
+        return {"mode": {"mode": self.mode()}, "movies": [], "brightness": {"mode": "enabled", "value": int(round(self.level * 100))}}
+
+    def probe(self):
+        try:
+            wled.info(self.host)
+        except wled.WledError:
+            raise ControllerError("%s is not answering" % self.name)
+        self.live = False
+        self.down = False
+
+    def check(self):
+        try:
+            wled.info(self.host)
+        except wled.WledError:
+            if not self.down:
+                note("%s (%s) has stopped answering" % (self.name, self.host))
+            self.down = True
+            raise ControllerError("%s is not answering" % self.name)
+
+    def play_stored(self, uid):
+        raise ControllerError("%s does not have that effect stored" % self.name)
+
+    def describe(self):
+        try:
+            i = wled.info(self.host)
+        except wled.WledError as e:
+            return "a WLED controller: NOT answering (%s)" % e
+        return "LEDs %d-%d of WLED %s (%s), version %s: answering, %s" % (
+            self.start, self.start + self.leds - 1, i.get("name"), self.host, i.get("ver"), "live" if i.get("live") else "showing its own effect")
+
+
 # How far apart the lights of a string or strip are, in centimetres: the Scene Builder needs it to draw a string at
 # its real length and to bend it without stretching it. It comes from the model info database (catalog.json) for the
 # kinds that are in it; for the rest it is asked in the Setup Wizard and kept with the device ("spacing" in
@@ -779,7 +906,9 @@ def tidy_spacing(value):
 
 def make_controller(entry):
     """The device a line of the controllers file describes."""
-    if entry.get("kind") == "govee":
+    if entry.get("kind") == "wled" or wled.is_wled(str(entry["ip"])):
+        device = WledLight(str(entry["name"]), str(entry["ip"]), int(entry.get("leds", 0)))
+    elif entry.get("kind") == "govee":
         device = GoveeLight(str(entry["name"]), str(entry["ip"]), int(entry.get("leds", 0)), str(entry.get("sku") or ""))
         device.frame = max(device.leds, min(255, int(entry.get("frame") or 0)))
     elif is_hue(str(entry["ip"])):
@@ -1545,6 +1674,8 @@ def device_uid(c):
             return str(govee.search(1.2, also=[c.ip]).get(c.ip, {}).get("id") or "")
         if c.kind == "hue":
             return str((hue.bridge_info(c.bridge_ip) or {}).get("id") or "")
+        if c.kind == "wled":
+            return str(wled.info(c.host).get("mac") or "")
         g = Controller(c.name, c.ip)._http("GET", "gestalt")
         return str(g.get("mac") or g.get("uuid") or "")
     except Exception:
@@ -1576,6 +1707,8 @@ def rewrite_device(c, **changes):
         c.ip = changes["ip"]
         if c.kind == "hue":
             c.bridge_ip = c.ip.split("#", 1)[0]
+        if c.kind == "wled":
+            c.host, c.start = wled.split(c.ip)
         try:
             TREE = tree_devices()
         except Exception:
@@ -1602,6 +1735,11 @@ def look_for(c):
             for ip, d in govee.search(2.5, also=setup_neighbours()).items():
                 if d.get("id") == c.uid and ip != c.ip and home_address(ip) and not taken(ip):
                     return ip
+        elif c.kind == "wled":
+            for ip, i in wled.search(more=setup_neighbours()).items():
+                moved = "%s~%d" % (ip, c.start)
+                if str(i.get("mac") or "") == c.uid and ip != c.host and home_address(ip) and not taken(moved):
+                    return moved
         elif c.kind == "hue":
             area = c.ip.split("#", 1)[1]
             for ip in hue.find_bridges(2.5):
@@ -1871,7 +2009,7 @@ def split_frames(raw):
                     r, g, b = (bytes(min(255, x + y) for x, y in zip(ch, w)) for ch in (r, g, b))
                 block[o:o + per:3], block[o + 1:o + per:3], block[o + 2:o + per:3] = r, g, b
         # LEDs driven directly need the correction; a Hue bridge works the brightness out for its own lamps
-        blocks.append(bytes(block).translate(GAMMA) if c.kind == "twinkly" else bytes(block))
+        blocks.append(bytes(block).translate(GAMMA) if c.kind in ("twinkly", "wled") else bytes(block))
         offset += c.leds
     return blocks, frames
 
@@ -2280,6 +2418,9 @@ def known_address(address):
     if is_hue(address):
         ip, area = address.split("#", 1)
         return home_address(ip) and bool(re.match(r"^[0-9a-fA-F-]{8,40}$", area))
+    if wled.is_wled(address):
+        ip, start = address.split("~", 1)
+        return home_address(ip) and start.isdigit() and int(start) < 20000
     return home_address(address)
 
 
@@ -2418,6 +2559,8 @@ def model_of(c):
         return "govee", getattr(c, "sku", "") or ""
     if c.kind == "hue":
         return "hue", ""
+    if c.kind == "wled":
+        return "wled", ""
     try:
         return "twinkly", str(TREE[CONTROLLERS.index(c)].get("product") or "")
     except (ValueError, IndexError, NameError, AttributeError):
@@ -2543,6 +2686,57 @@ def setup_govee_read(body):
                        "coords": known["coords"] if known else govee_places(shape, seen)}}
 
 
+# ---------- WLED: find a controller, choose one of its outputs or segments ----------
+# Each output or segment becomes a light of its own ("<address>~<first LED>"), laid out straight at its real
+# length; it is bent into shape in the Scene Builder. Only read from the controller: nothing on it changes.
+
+def setup_wled_find(extra):
+    """WLED controllers on the network, and at any addresses typed in, each with the parts it can be split into."""
+    found = wled.search(also=[ip for ip in extra if home_address(ip)], more=setup_neighbours())
+    controllers = []
+    for ip, i in sorted(found.items(), key=lambda kv: ipaddress.IPv4Address(kv[0])):
+        if not home_address(ip):
+            continue
+        try:
+            p = wled.parts(ip)
+        except wled.WledError:
+            continue
+        for part in p["parts"]:
+            address = "%s~%d" % (ip, part["start"])
+            mine = next((c for c in CONTROLLERS if c.ip == address), None)
+            part.update(address=address, inUse=bool(mine),
+                        scene=SCENE["name"]() if mine else SCENE["used_by"](address))      # noqa: F821
+        controllers.append({"ip": ip, "name": p["name"], "version": p["version"], "leds": p["leds"], "parts": p["parts"]})
+    note("Looking for WLED controllers: %d answered: %s" % (len(controllers), "; ".join("%s at %s" % (c["name"], c["ip"]) for c in controllers) or "none"))
+    return {"controllers": controllers, "spacing": wled.DEFAULT_SPACING_CM}
+
+
+def setup_wled_read(body):
+    """What setup_save needs for one part of a WLED controller: where its LEDs start, how many, how far apart."""
+    ip = str(body.get("ip") or "")
+    try:
+        start, n = int(body.get("start")), int(body.get("leds"))
+    except (TypeError, ValueError):
+        raise StudioError("Choose an output or segment first.")
+    if not home_address(ip):
+        raise StudioError("Choose a controller first.")
+    try:
+        total = int(wled.info(ip)["leds"].get("count") or 0)
+    except wled.WledError as e:
+        raise StudioError("That controller is not answering: %s" % e)
+    if not (0 <= start and 1 <= n and start + n <= total):
+        raise StudioError("That controller has %d LEDs, so LEDs %d to %d are not all there." % (total, start + 1, start + n))
+    spacing = tidy_spacing(body.get("spacing")) or wled.DEFAULT_SPACING_CM
+    address = "%s~%d" % (ip, start)
+    name = " ".join(str(body.get("name") or "").split())[:60] or "WLED %s" % address
+    device = {"name": name, "ip": address, "leds": n, "bytes": 3, "kind": "wled", "spacing": spacing}
+    return {"controllers": [device],
+            "report": [{"name": name, "leds": n, "strands": 1, "source": "wled", "mapped3d": True}],
+            "layout": {"devices": [{"name": name, "ip": address, "product": "WLED", "leds": n, "offset": 0,
+                                    "profile": "RGB", "frameRate": 40, "movieCapacity": 0}],
+                       "ledCount": n, "strings": [[0, n]], "coords": govee_places("line", n)}}
+
+
 # ---------- finding the last light of a strip that has been cut short ----------
 # The wizard lights one section at a time, white on dim blue, and the person at the strip steps it along until
 # the white one is the last light they have. Only what playing an effect sends: ask how the light is set, switch
@@ -2646,6 +2840,8 @@ def setup_parts(body):
                 if len(channels) != item["leds"] or any(not 0 <= x <= 255 for x in channels):
                     return None
                 item.update(kind="hue", bytes=3, channels=channels)
+            elif wled.is_wled(c["ip"]):                 # one output or segment of a WLED controller
+                item.update(kind="wled", bytes=3)
             else:                                       # a Govee light: said to be one, or already set up as one
                 known = next((k for k in CONTROLLERS if k.ip == c["ip"]), None)
                 if c.get("kind") == "govee" or (c.get("kind") is None and known is not None and known.kind == "govee"):
@@ -3065,6 +3261,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, setup_govee_step(body))
                 elif sub == "api/setup/govee/read":
                     self._send(200, setup_govee_read(body))
+                elif sub == "api/setup/wled/find":
+                    self._send(200, setup_wled_find(ips))
+                elif sub == "api/setup/wled/read":
+                    self._send(200, setup_wled_read(body))
                 elif sub == "api/setup/hue/find":
                     self._send(200, setup_hue_find(ips))
                 elif sub == "api/setup/hue/pair":
@@ -3448,8 +3648,8 @@ logbook.trace_all(globals(), (
     "find_ends", "set_hidden", "set_favorite", "borrow_tree", "return_tree", "save_design", "make_backup", "restore_backup",
     "studio_preview", "studio_stop", "studio_send_design", "studio_remove_design", "studio_save_layout", "store_preview",
     "setup_find", "setup_read", "setup_describe", "setup_hue_find", "setup_hue_pair", "setup_hue_areas", "setup_hue_read", "setup_govee_find",
-    "setup_govee_read", "setup_govee_step", "setup_save", "follow", "learn_uid", "rename_device", "device_spacing", "resume", "tidy_renamed", "move_design", "start", "stop", "shutdown"), TRACE)
-for _kind in (Controller, HueArea, GoveeLight):
+    "setup_govee_read", "setup_govee_step", "setup_wled_find", "setup_wled_read", "setup_save", "follow", "learn_uid", "rename_device", "device_spacing", "resume", "tidy_renamed", "move_design", "start", "stop", "shutdown"), TRACE)
+for _kind in (Controller, HueArea, GoveeLight, WledLight):
     logbook.trace_all(_kind, ("go_live", "end_live", "set_mode", "set_brightness", "probe", "check", "play_stored", "live_mode", "lost", "let_go",
                               "put_back_after_a_crash"), TRACE)
 logbook.trace_all(Streamer, ("play", "stop"), TRACE)

@@ -121,7 +121,7 @@ export function rowOf(count) {
 // Can this scene's lights be bent? Not ones with a real map, nor a light drawn as its 3D model.
 export function canBend(scene, mapped, model) {
   const devices = scene.devices || [];
-  return !model && (!mapped || (devices.length > 0 && devices.every((d) => d.type === 'govee')));
+  return !model && (!mapped || (devices.length > 0 && devices.every((d) => d.type === 'govee' || d.type === 'wled')));
 }
 
 // n lights spread evenly along a path, as a shape like shapeOf()'s (with nothing more to scale or centre).
