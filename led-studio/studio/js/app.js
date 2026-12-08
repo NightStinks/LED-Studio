@@ -411,7 +411,7 @@ function showMobile(m) {
 }
 
 async function loadMobile() {
-  $('#mobile-url').value = ports.remote ? pageAt(ports.remote, '/') : location.origin + '/';
+  $('#mobile-url').value = ports.remote ? pageAt(ports.remote, '/') : new URL('../', location.href).href;
   try { showMobile(await (await fetch('api/mobile')).json()); } catch (err) { /* the cards keep what they showed */ }
 }
 

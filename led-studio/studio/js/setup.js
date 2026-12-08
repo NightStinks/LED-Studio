@@ -853,7 +853,7 @@ async function save(w) {
     return;
   }
   if (!w.alive) { return; }
-  const remote = location.origin + '/';
+  const remote = new URL('../', location.href).href;      // works behind a proxy that serves this under a path of its own (Home Assistant's ingress)
   show(w, 4, 'Your lights are ready', [
     el('p', { textContent: `${lights(r.layout.ledCount)} ${holders(r.controllers, r.layout.devices.length)} ${w.into && w.savedName ? 'have joined the scene "' + w.savedName + '"' : 'are set up' + (w.savedName ? ' as the scene "' + w.savedName + '"' : '')}. What to do next:` }),
     el('ol', { className: 'setup-list' },

@@ -3158,7 +3158,7 @@ class Handler(BaseHTTPRequestHandler):
     def studio_get(self):
         if urllib.parse.urlsplit(self.path).path == "/studio":      # the page's own addresses need the closing slash
             self.send_response(301)
-            self.send_header("Location", "/studio/")
+            self.send_header("Location", "studio/")       # relative: right behind a proxy that adds a path in front, too
             self.send_header("Content-Length", "0")
             self.end_headers()
             return

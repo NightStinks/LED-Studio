@@ -1,0 +1,35 @@
+name: LED Studio
+version: "0.1.0"
+slug: led_studio
+description: Design 3D light effects and play them across Twinkly, WLED, Hue and Govee lights.
+url: https://github.com/NightStinks/LED-Studio
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: application
+boot: auto
+# On the host's network: finding lights uses broadcasts, and frames go out over UDP.
+host_network: true
+ingress: true
+ingress_port: 8097
+ingress_entry: studio/
+panel_icon: mdi:led-strip-variant
+panel_title: LED Studio
+# The phone remote is also served straight from the host at this port, for phones that are not signed in to HA.
+webui: http://[HOST]:[PORT:8097]/
+ports:
+  8097/tcp: 8097
+ports_description:
+  8097/tcp: LED Studio and the phone remote (served on the host's network)
+# Home networks the Setup Wizard asks address by address, as well as by broadcast: up to four /24s.
+# Needed when your lights are on a different /24 from Home Assistant (a /22 or larger home network).
+options:
+  find_in:
+    - 192.168.4.0/24
+    - 192.168.5.0/24
+    - 192.168.6.0/24
+    - 192.168.7.0/24
+schema:
+  find_in:
+    - str

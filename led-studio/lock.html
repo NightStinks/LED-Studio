@@ -7,7 +7,7 @@
 <title>Enter PIN</title>
 <script>
   // The light/dark choice of the page this keypad is standing in for, applied before anything is drawn.
-  try { document.documentElement.dataset.theme = (localStorage.getItem(location.pathname.indexOf('/studio') === 0 ? 'led-theme-studio' : 'led-theme-remote') || localStorage.getItem('led-theme')) === 'light' ? 'light' : 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+  try { document.documentElement.dataset.theme = (localStorage.getItem(location.pathname.indexOf('/studio') >= 0 ? 'led-theme-studio' : 'led-theme-remote') || localStorage.getItem('led-theme')) === 'light' ? 'light' : 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }
 </script>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
@@ -55,7 +55,7 @@
   async function send() {
     busy = true;
     try {
-      const res = await fetch('/api/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin }) });
+      const res = await fetch(new URL(location.pathname.indexOf('/studio') >= 0 ? location.pathname.replace(/\/studio.*$/, '/api/unlock') : location.pathname.replace(/[^/]*$/, 'api/unlock'), location.href), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin }) });
       if (res.ok) { location.reload(); return; }
       const reply = await res.json().catch(() => ({}));
       note.textContent = reply.error || 'That PIN is not right.';
